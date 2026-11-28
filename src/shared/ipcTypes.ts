@@ -165,17 +165,23 @@ export interface NtwineApi {
   // Self-update. Main owns
   // the updater (src/main/updater.ts); in dev, e2e and Linux runs it never starts, and these
   // still answer — `getUpdateState` is a permanent `idle` (or, in an e2e run, the state pinned by
-  // NTWINE_E2E_UPDATE_STATE), `installUpdate` a no-op.
+  // NTWINE_E2E_UPDATE_STATE), `installUpdate` a no-op, `checkForUpdates` `unsupported` (or, with
+  // a pinned state, an immediate answer from it).
   getUpdateState(): Promise<UpdateState>;
   onUpdateState(cb: (s: UpdateState) => void): () => void; // 'ntwine:update-state' broadcast, once per transition
   installUpdate(): Promise<void>; // quits and installs only when `ready`; otherwise a no-op
   openReleasesPage(): Promise<void>; // opens RELEASES_URL — fixed in main, never renderer-supplied
   getAppVersion(): Promise<string>; // app.getVersion()
+  // A manual check (updater.ts's `checkNow`): resolves with its outcome once answered. A check
+  // already in flight is joined, never duplicated.
+  checkForUpdates(): Promise<UpdateCheck>;
+  onUpdateCheck(cb: (c: UpdateCheck) => void): () => void; // 'ntwine:update-check' broadcast, every manual-check report
 }
 
 // Self-update: what the renderer is told about Electron's `autoUpdater`,
 // as decided by the pure state machine in src/main/updater.ts. Deliberately coarse — checking
-// and ordinary network failures are `idle` (silent, retried on the next tick). `downloading`
+// and ordinary network failures are `idle` (silent, retried on the next tick; a manual check
+// reports them through `UpdateCheck` below instead). `downloading`
 // covers the gap between Electron's `update-available` and `update-downloaded`, which on a large
 // Mac bundle can run for minutes; Squirrel reports no progress, so it carries none. A download
 // that fails for an ordinary reason falls back to `idle`. Beyond that the user only hears "an
@@ -186,6 +192,17 @@ export type UpdateState =
   | { kind: 'downloading' } // found and downloading; no progress is available
   | { kind: 'ready'; version: string } // downloaded; restart installs
   | { kind: 'failed'; reason: 'signature'; downloadUrl: string }; // code-signature mismatch only
+
+// The latest manual "Check for Updates" (src/main/updater.ts's `checkNow`), reported apart from
+// `UpdateState` so automatic checks stay silent and the banner never has a "checking" or
+// "up to date" notice to filter out. Only a manual check ever moves it:
+//  - `none`: no manual check yet in this window.
+//  - `checking`: a manual check is waiting for the feed.
+//  - `up-to-date` / `error`: that check's answer (an error is any failure but a signature mismatch).
+//  - `update`: an update was found, or one was already downloading, ready or failed; `UpdateState`
+//    carries the details, and the renderer brings back a dismissed banner.
+//  - `unsupported`: no updater runs in this build (dev run, Linux), so nothing was checked.
+export type UpdateCheck = 'none' | 'checking' | 'up-to-date' | 'update' | 'error' | 'unsupported';
 // The single GitHub repo slug: the update feed (src/main/updater.ts) and RELEASES_URL both derive
 // from it. forge.config.ts's iconUrl repeats it as a literal (build config cannot import app source).
 export const UPDATE_REPO = 'aliasness-studio/Ntwine';

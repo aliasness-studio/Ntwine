@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Page } from '@playwright/test';
+import type { ElectronApplication, Page } from '@playwright/test';
 import { importAndWait, openSettings } from './harness/actions';
 import { buildFixtureLibrary } from './fixture/library';
 import { expect, test } from './harness/fixtures';
@@ -10,8 +10,12 @@ import { launchNtwine } from './harness/launch';
 // An e2e run never starts the real updater, so the update state is pinned through
 // NTWINE_E2E_UPDATE_STATE (src/main/e2e.ts): `ntwine:getUpdateState` then answers the pinned
 // state and UpdateStore renders the banner from that alone. The pinned updater's install is a
-// no-op, so clicking "Restart to update" here never quits the app.
-async function withPinnedUpdate(updateState: string, body: (page: Page) => Promise<void>) {
+// no-op, so clicking "Restart to update" here never quits the app, and its manual check answers
+// at once from the pinned state without touching the network (`idle` → up to date).
+async function withPinnedUpdate(
+  updateState: string,
+  body: (page: Page, app: ElectronApplication) => Promise<void>,
+) {
   const root = mkdtempSync(join(tmpdir(), 'ntwine-e2e-update-'));
   const fixture = buildFixtureLibrary(root);
   const l = await launchNtwine({
@@ -22,7 +26,7 @@ async function withPinnedUpdate(updateState: string, body: (page: Page) => Promi
   });
   try {
     await importAndWait(l.page);
-    await body(l.page);
+    await body(l.page, l.app);
   } finally {
     await l.close();
     rmSync(root, { recursive: true, force: true });
@@ -94,4 +98,97 @@ test('with no update in flight, there is no banner and no top-bar button', async
 
   await expect(page.getByTestId('update-banner')).toHaveCount(0);
   await expect(page.getByTestId('update-reminder')).toHaveCount(0);
+});
+
+// --- Check for Updates -------------------------------------------------------------------------
+
+test('Settings: Check for Updates says Ntwine is up to date, with the version, in a polite live region', async () => {
+  await withPinnedUpdate('idle', async (page) => {
+    await openSettings(page);
+    const version = page.getByTestId('settings-version');
+    await expect(version).toHaveText(/^\d+\.\d+\.\d+/);
+    const status = page.getByTestId('settings-update-status');
+    await expect(status).toHaveRole('status');
+    await expect(status).toHaveAttribute('aria-live', 'polite');
+    await expect(status).toHaveText('');
+
+    const button = page.getByRole('button', { name: 'Check for Updates' });
+    await button.click();
+    await expect(status).toHaveText(
+      `Ntwine is up to date. You have the latest version, ${await version.textContent()}.`,
+    );
+    await expect(button).toBeEnabled();
+    await expect(page.getByTestId('update-banner')).toHaveCount(0);
+  });
+});
+
+test('Settings: with no updater in this build, Check for Updates says so instead of checking', async ({
+  ntwine,
+}) => {
+  const { page } = ntwine;
+  await importAndWait(page);
+  await openSettings(page);
+
+  await page.getByRole('button', { name: 'Check for Updates' }).click();
+  await expect(page.getByTestId('settings-update-status')).toHaveText(
+    'Updates are only available in the installed app.',
+  );
+  await expect(page.getByTestId('update-banner')).toHaveCount(0);
+});
+
+test('Settings: while an update downloads, Check for Updates brings a dismissed banner back', async () => {
+  await withPinnedUpdate('downloading', async (page) => {
+    const banner = page.getByTestId('update-banner');
+    await banner.getByRole('button', { name: 'Dismiss update notice' }).click();
+    await expect(banner).toHaveCount(0);
+
+    await openSettings(page);
+    await expect(page.getByTestId('settings-update-status')).toHaveText('Downloading update…');
+    await page.getByRole('button', { name: 'Check for Updates' }).click();
+    await expect(banner).toHaveCount(1);
+    await expect(page.getByTestId('update-reminder')).toHaveCount(0);
+    await expect(page.getByTestId('settings-update-status')).toHaveText('Downloading update…');
+  });
+});
+
+test('menu: Check for Updates… sits where the platform expects it and answers in a message box', async () => {
+  await withPinnedUpdate('idle', async (_page, app) => {
+    const layout = await app.evaluate(({ Menu }) =>
+      (Menu.getApplicationMenu()?.items ?? []).map((menu) => ({
+        role: menu.role,
+        items: menu.submenu?.items.map((i) => i.id || i.role || i.type) ?? [],
+      })),
+    );
+    if (process.platform === 'darwin') {
+      expect(layout[0].role).toBe('appmenu');
+      expect(layout[0].items.slice(0, 2)).toStrictEqual(['about', 'check-for-updates']);
+    } else {
+      expect(layout.at(-1)).toStrictEqual({ role: 'help', items: ['check-for-updates'] });
+    }
+
+    // dialog.showMessageBox is read off the module at call time (main.ts), so this stub, set in
+    // the main process, catches the box the click opens instead of showing a real one.
+    const shown = await app.evaluate(async ({ dialog, Menu }) => {
+      const boxes: unknown[] = [];
+      dialog.showMessageBox = (async (options: unknown) => {
+        boxes.push(options);
+        return { response: 0, checkboxChecked: false };
+      }) as unknown as typeof dialog.showMessageBox;
+      const item = Menu.getApplicationMenu()?.getMenuItemById('check-for-updates');
+      if (!item) throw new Error('no check-for-updates menu item');
+      item.click();
+      for (let i = 0; i < 50 && boxes.length === 0; i++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      return { label: item.label, boxes };
+    });
+    expect(shown.label).toBe('Check for Updates…');
+    expect(shown.boxes).toHaveLength(1);
+    expect(shown.boxes[0]).toMatchObject({
+      type: 'info',
+      message: 'Ntwine is up to date.',
+      detail: expect.stringMatching(/^You have the latest version, \d+\.\d+\.\d+/),
+      buttons: ['OK'],
+    });
+  });
 });

@@ -17,10 +17,12 @@ export interface E2EConfig {
    * NTWINE_E2E itself; the harness sets it by default (NTWINE_E2E_HEADED=1 opts back out). */
   hidden: boolean;
   /** NTWINE_E2E_UPDATE_STATE — what `ntwine:getUpdateState` answers in this run, since an e2e run
-   * never starts the real updater. `downloading`, or `ready:<release name>` with the name taken
-   * verbatim (e.g. `ready:Ntwine v0.2.0 (beta)`). The pinned updater's install is a no-op, so a
-   * spec can click "Restart to update" safely. Absent → null (the usual permanent `idle`). */
-  updateState: Extract<UpdateState, { kind: 'downloading' | 'ready' }> | null;
+   * never starts the real updater. `idle`, `downloading`, or `ready:<release name>` with the name
+   * taken verbatim (e.g. `ready:Ntwine v0.2.0 (beta)`). The pinned updater's install is a no-op,
+   * so a spec can click "Restart to update" safely, and its manual check answers at once with no
+   * network: `up-to-date` when pinned `idle`, `update` otherwise. Absent → null (no updater: the
+   * usual permanent `idle`, and a manual check answers `unsupported`). */
+  updateState: Extract<UpdateState, { kind: 'idle' | 'downloading' | 'ready' }> | null;
 }
 
 export class E2EConfigError extends Error {}
@@ -35,18 +37,19 @@ function absoluteOrNull(env: NodeJS.ProcessEnv, key: string): string | null {
 
 const READY_PREFIX = 'ready:';
 
-/** Absent → null; exactly "downloading", or "ready:" plus a non-blank release name → that state;
- * anything else → E2EConfigError. */
+/** Absent → null; exactly "idle" or "downloading", or "ready:" plus a non-blank release name →
+ * that state; anything else → E2EConfigError. */
 function updateStateOrNull(env: NodeJS.ProcessEnv): E2EConfig['updateState'] {
   const value = env.NTWINE_E2E_UPDATE_STATE;
   if (value === undefined || value === '') return null;
+  if (value === 'idle') return { kind: 'idle' };
   if (value === 'downloading') return { kind: 'downloading' };
   if (value.startsWith(READY_PREFIX)) {
     const version = value.slice(READY_PREFIX.length);
     if (version.trim() !== '') return { kind: 'ready', version };
   }
   throw new E2EConfigError(
-    `NTWINE_E2E_UPDATE_STATE accepts only "downloading" or "ready:<release name>" (got "${value}")`,
+    `NTWINE_E2E_UPDATE_STATE accepts only "idle", "downloading" or "ready:<release name>" (got "${value}")`,
   );
 }
 

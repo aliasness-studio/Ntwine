@@ -1,5 +1,6 @@
 // Settings overlay (the small gear at the bottom of the rail): current
-// library root, a re-pick button (persists + re-stats, no re-import), and a re-run-import button.
+// library root, a re-pick button (persists + re-stats, no re-import), a re-run-import button, and
+// the version with a Check for Updates button whose answer shows beneath it.
 // App.tsx owns the open/closed boolean and renders this conditionally; this component owns
 // everything inside the sheet itself.
 import { observer } from 'mobx-react-lite';
@@ -11,6 +12,7 @@ import {
   writeDragCardStyle,
   type DragCardStyle,
 } from '../dragCardStyle';
+import { settingsUpdateStatus } from '../settingsUpdateStatus';
 import { api } from '../stores/api';
 import { useStores } from './StoreContext';
 
@@ -121,6 +123,24 @@ const ChoiceButton = styled.button<{ $active: boolean }>`
 const FieldHint = styled.div`
   font-size: 11px;
   color: ${(p) => p.theme.color.textFaint};
+`;
+
+// The version and its update button on one line, the button pushed to the right edge.
+const VersionRow = styled.div`
+  display: flex;
+  align-items: center;
+  gap: 12px;
+
+  & > button {
+    flex-shrink: 0;
+    margin-left: auto;
+  }
+`;
+
+// The live region for the update line. Always mounted (only its text changes) so each answer is
+// announced, and one line tall even when empty so an answer arriving does not shift the sheet.
+const UpdateStatus = styled(FieldHint)`
+  min-height: 1.4em;
 `;
 
 // Human labels for the stored style ids. Kept beside the UI that shows them rather than in
@@ -245,10 +265,23 @@ export const SettingsSheet = observer(function SettingsSheet({ onClose }: Settin
         </FieldRow>
         <FieldRow>
           <FieldLabel>Version</FieldLabel>
-          <FieldValue data-testid="settings-version">{update.version ?? '…'}</FieldValue>
-          {update.state.kind === 'ready' && (
-            <FieldHint>Update downloaded — restart to install.</FieldHint>
-          )}
+          <VersionRow>
+            <FieldValue data-testid="settings-version">{update.version ?? '…'}</FieldValue>
+            <Button
+              type="button"
+              disabled={update.checking}
+              onClick={() =>
+                update
+                  .checkForUpdates()
+                  .catch((err) => console.error('SettingsSheet: checkForUpdates failed', err))
+              }
+            >
+              Check for Updates
+            </Button>
+          </VersionRow>
+          <UpdateStatus role="status" aria-live="polite" data-testid="settings-update-status">
+            {settingsUpdateStatus(update.state, update.check, update.version)}
+          </UpdateStatus>
         </FieldRow>
         {importStore.phase !== null && (
           <StatusLine>
