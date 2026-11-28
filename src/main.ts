@@ -1,4 +1,14 @@
-import { app, autoUpdater, BrowserWindow, clipboard, dialog, ipcMain, screen, shell } from 'electron';
+import {
+  app,
+  autoUpdater,
+  BrowserWindow,
+  clipboard,
+  dialog,
+  ipcMain,
+  Menu,
+  screen,
+  shell,
+} from 'electron';
 import { execFile, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -7,6 +17,7 @@ import { promisify } from 'node:util';
 import started from 'electron-squirrel-startup';
 import { openCatalog } from './main/catalog/db';
 import { resolveWindowIcon } from './main/appIcon';
+import { appMenuTemplate, createMenuCheck } from './main/appMenu';
 import { computeDefaultBounds } from './main/defaultBounds';
 import { registerDragHandler } from './main/drag';
 import { makeE2EEmitter, readE2EConfig, type E2EConfig } from './main/e2e';
@@ -30,6 +41,7 @@ import {
 import { registerSampleFileHandlers } from './main/sampleFile';
 import { claimStartup, revealPrimary } from './main/singleInstance';
 import {
+  checkNowOrUnsupported,
   createUpdater,
   feedArchFor,
   fixedStateUpdater,
@@ -38,7 +50,7 @@ import {
   shouldRunUpdater,
 } from './main/updater';
 import { openUserDb } from './main/user/userDb';
-import type { ImportProgress, UpdateState } from './shared/ipcTypes';
+import type { ImportProgress, UpdateCheck, UpdateState } from './shared/ipcTypes';
 
 // Handle creating/removing shortcuts on Windows when installing/uninstalling.
 if (started) {
@@ -261,6 +273,21 @@ async function inspectApplicationsCopy(bundle: string): Promise<InstalledCopy> {
   }
 }
 
+// Restores, shows and focuses the window, or recreates it if macOS kept the app alive with none
+// (singleInstance.ts's revealPrimary).
+const bringWindowForward = (): void => {
+  revealPrimary({
+    window: mainWindow,
+    startupDone,
+    createWindow: () => (mainWindow = createWindow()),
+    focusApp: () => {
+      // macOS only (`steal` is ignored elsewhere): raises the app, including an app-modal
+      // startup dialog, which a window-level focus cannot reach.
+      if (app.isReady()) app.focus({ steal: true });
+    },
+  });
+};
+
 // A later launch of any copy that shares this user data (singleInstance.ts) has just quit and
 // asked this one to come forward. Registered only by the lock holder. A quiet E2E run reports the
 // hand-over without raising its window: showing or focusing it would steal the developer's focus.
@@ -268,16 +295,7 @@ if (role === 'primary') {
   app.on('second-instance', () => {
     e2eEmit?.('ntwine:e2e:second-instance', {});
     if (e2e?.hidden) return;
-    revealPrimary({
-      window: mainWindow,
-      startupDone,
-      createWindow: () => (mainWindow = createWindow()),
-      focusApp: () => {
-        // macOS only (`steal` is ignored elsewhere): raises the app, including an app-modal
-        // startup dialog, which a window-level focus cannot reach.
-        if (app.isReady()) app.focus({ steal: true });
-      },
-    });
+    bringWindowForward();
   });
 }
 
@@ -423,6 +441,8 @@ app.whenReady().then(async () => {
   // NTWINE_E2E_UPDATE_STATE, from a fixed-state stub that never touches `autoUpdater`.
   // feedArchFor maps every Mac to the universal feed (the only Mac asset published).
   const version = app.getVersion();
+  // True while a manual check waits for its answer; the menu item reads "Checking for Updates…".
+  let menuChecking = false;
   const updater = shouldRunUpdater({
     isPackaged: app.isPackaged,
     platform: process.platform,
@@ -436,6 +456,12 @@ app.whenReady().then(async () => {
           version,
         }),
         onState: (s: UpdateState) => sendToWindow('ntwine:update-state', s),
+        onCheck: (c: UpdateCheck) => {
+          if ((c === 'checking') !== menuChecking) {
+            menuChecking = c === 'checking';
+            setAppMenu();
+          }
+        },
       })
     : e2e?.updateState
       ? fixedStateUpdater(e2e.updateState)
@@ -446,6 +472,36 @@ app.whenReady().then(async () => {
     openExternal: (url) => shell.openExternal(url),
     version,
   });
+
+  // The application menu (appMenu.ts): Electron's default plus Check for Updates…. Set only now,
+  // once the updater exists; until then (the move prompt) Electron's own default is showing.
+  // The message box has no parent window: it must show even when macOS has no window open, and a
+  // sheet on a minimized or hidden window would not be seen.
+  const menuCheck = createMenuCheck({
+    checkNow: () => checkNowOrUnsupported(updater),
+    revealUpdate: bringWindowForward,
+    showMessage: ({ message, detail }) =>
+      dialog.showMessageBox({
+        type: 'info',
+        message,
+        ...(detail !== null ? { detail } : {}),
+        buttons: ['OK'],
+      }),
+    version,
+    log: console.error,
+  });
+  const setAppMenu = (): void => {
+    Menu.setApplicationMenu(
+      Menu.buildFromTemplate(
+        appMenuTemplate({
+          platform: process.platform,
+          checking: menuChecking,
+          onCheckForUpdates: () => void menuCheck(),
+        }),
+      ),
+    );
+  };
+  setAppMenu();
   updater?.start();
 });
 
