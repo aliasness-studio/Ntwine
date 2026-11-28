@@ -55,7 +55,9 @@ drawing waveforms in the background.
 **Updates.** Updates download in the background. While one downloads, a slim banner above the
 search bar says so, and you can keep working. When one is ready, the banner offers **Restart to
 update**; otherwise the update applies the next time you quit and reopen Ntwine. If you close
-the banner, an update icon stays at the right end of the search bar until you act on it.
+the banner, an update icon stays at the right end of the search bar until you act on it. To check
+right away, choose **Ntwine → Check for Updates…** on macOS or **Help → Check for Updates…** on
+Windows, or click **Check for Updates** beside the version in Settings.
 
 ## Privacy and your files
 
