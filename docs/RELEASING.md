@@ -79,7 +79,7 @@ Expect the title above, not marked pre-release, and four assets: the
 
 Installed copies do not see the release straight away. The update feed (update.electronjs.org)
 caches its answer, so allow ten minutes or more after publishing before an app's next check
-offers the new version. An app checks 30 seconds after launch and every four hours after that.
+offers the new version. An app checks 30 seconds after launch and every ten minutes after that.
 
 ### When a run fails
 
@@ -361,7 +361,7 @@ publisher configured; the `publish` script in `package.json` is not part of rele
 
 **The updater is silent until two things are true:** the repository is public, and at least one
 non-pre-release Release exists. Before then update.electronjs.org answers 404, which the app logs
-and retries every 4 hours without showing anything. A dry run (§2) never satisfies this. Check
+and retries every 10 minutes without showing anything. A dry run (§2) never satisfies this. Check
 the feed by asking it for an update from an old version: `404` means not live yet, `200` means an
 update would be offered, `204` means none is newer:
 

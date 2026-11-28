@@ -7,7 +7,9 @@ import { RELEASES_URL, UPDATE_REPO, type UpdateState } from '../shared/ipcTypes'
  */
 
 export const UPDATE_INITIAL_DELAY_MS = 30_000;
-export const UPDATE_INTERVAL_MS = 4 * 60 * 60 * 1000;
+// update-electron-app's default; update.electronjs.org asks clients to check at most once every
+// five minutes.
+export const UPDATE_INTERVAL_MS = 10 * 60 * 1000;
 // One slug for the feed and the Releases page: defined in shared (RELEASES_URL derives from it),
 // re-exported here so the updater's own callers and tests keep importing it from this module.
 export { UPDATE_REPO };

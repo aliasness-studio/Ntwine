@@ -64,7 +64,7 @@ the banner, an update icon stays at the right end of the search bar until you ac
   application data folder.
 - **Network use:** besides the cover art at import, the packaged app checks
   update.electronjs.org (backed by this repo's GitHub Releases) for updates 30 s after launch and
-  every 4 hours. Nothing else leaves your machine.
+  every 10 minutes. Nothing else leaves your machine.
 
 ## Problems and feedback
 

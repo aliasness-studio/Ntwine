@@ -93,7 +93,13 @@ describe('createUpdater', () => {
     vi.useRealTimers();
   });
 
-  it('checks after the initial delay and then every 4 hours', () => {
+  it('first checks 30 s after launch, then every 10 minutes (the feed asks for at most one per 5)', () => {
+    expect(UPDATE_INITIAL_DELAY_MS).toBe(30_000);
+    expect(UPDATE_INTERVAL_MS).toBe(10 * 60 * 1000);
+    expect(UPDATE_INTERVAL_MS).toBeGreaterThanOrEqual(5 * 60 * 1000);
+  });
+
+  it('checks after the initial delay and then once per interval', () => {
     const { autoUpdater, updater } = setup();
     updater.start();
     expect(autoUpdater.setFeedURL).toHaveBeenCalledWith({ url: FEED });
