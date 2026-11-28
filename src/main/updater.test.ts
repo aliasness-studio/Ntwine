@@ -3,8 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RELEASES_URL, type UpdateState } from '../shared/ipcTypes';
 import {
   type AutoUpdaterLike,
+  UPDATE_CHECK_TIMEOUT_MS,
   UPDATE_INITIAL_DELAY_MS,
   UPDATE_INTERVAL_MS,
+  checkNowOrUnsupported,
   classifyUpdateError,
   createUpdater,
   feedArchFor,
@@ -35,10 +37,14 @@ const FEED = 'https://update.electronjs.org/aliasness-studio/Ntwine/darwin-unive
 function setup() {
   const autoUpdater = new FakeAutoUpdater();
   const onState = vi.fn();
+  const onCheck = vi.fn();
   const log = vi.fn();
-  const updater = createUpdater({ autoUpdater, feedUrl: FEED, onState, log });
-  return { autoUpdater, onState, log, updater };
+  const updater = createUpdater({ autoUpdater, feedUrl: FEED, onState, onCheck, log });
+  return { autoUpdater, onState, onCheck, log, updater };
 }
+
+// Lets a resolved promise's callbacks run without advancing the fake clock.
+const flush = () => Promise.resolve();
 
 describe('updater helpers', () => {
   it('feedUrlFor builds the update.electronjs.org URL', () => {
@@ -403,6 +409,238 @@ describe('createUpdater', () => {
   });
 });
 
+describe('createUpdater: checkNow (a manual check)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('checks straight away, reports checking, then up-to-date when nothing is newer', async () => {
+    const { autoUpdater, onState, onCheck, updater } = setup();
+    updater.start();
+
+    const result = updater.checkNow();
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+    expect(onCheck.mock.calls).toStrictEqual([['checking']]);
+
+    autoUpdater.emit('update-not-available');
+
+    await expect(result).resolves.toBe('up-to-date');
+    expect(onCheck.mock.calls).toStrictEqual([['checking'], ['up-to-date']]);
+    expect(updater.state()).toStrictEqual({ kind: 'idle' });
+    expect(onState).not.toHaveBeenCalled();
+  });
+
+  it('a failed check reports error, logs it, leaves state idle, and polling carries on', async () => {
+    const { autoUpdater, onState, onCheck, log, updater } = setup();
+    updater.start();
+
+    const result = updater.checkNow();
+    autoUpdater.emit('error', new Error('net::ERR_INTERNET_DISCONNECTED'));
+
+    await expect(result).resolves.toBe('error');
+    expect(onCheck).toHaveBeenLastCalledWith('error');
+    expect(updater.state()).toStrictEqual({ kind: 'idle' });
+    expect(onState).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log.mock.calls[0][0]).toMatch(/ERR_INTERNET_DISCONNECTED/);
+
+    vi.advanceTimersByTime(UPDATE_INITIAL_DELAY_MS + UPDATE_INTERVAL_MS);
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(3);
+  });
+
+  it('an update found → downloading (reported first), then the check reports update', async () => {
+    const { autoUpdater, onState, onCheck, updater } = setup();
+    updater.start();
+
+    const result = updater.checkNow();
+    autoUpdater.emit('update-available');
+
+    await expect(result).resolves.toBe('update');
+    expect(updater.state()).toStrictEqual({ kind: 'downloading' });
+    expect(onState).toHaveBeenCalledWith({ kind: 'downloading' });
+    expect(onState.mock.invocationCallOrder[0]).toBeLessThan(
+      onCheck.mock.invocationCallOrder[1],
+    );
+    expect(onCheck.mock.calls).toStrictEqual([['checking'], ['update']]);
+  });
+
+  it('a signature error during a manual check → failed as before, reported as update, polling stops', async () => {
+    const { autoUpdater, onCheck, updater } = setup();
+    updater.start();
+
+    const result = updater.checkNow();
+    autoUpdater.emit('error', new Error(SIGNATURE_MISMATCH));
+
+    await expect(result).resolves.toBe('update');
+    expect(updater.state()).toStrictEqual({
+      kind: 'failed',
+      reason: 'signature',
+      downloadUrl: RELEASES_URL,
+    });
+    expect(onCheck).toHaveBeenLastCalledWith('update');
+    vi.advanceTimersByTime(UPDATE_INITIAL_DELAY_MS + UPDATE_INTERVAL_MS * 3);
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+  });
+
+  it('while downloading, ready or failed it never checks: it reports update straight away, every time', async () => {
+    const downloading = setup();
+    downloading.updater.start();
+    downloading.updater.checkNow();
+    downloading.autoUpdater.emit('update-available');
+    downloading.autoUpdater.checkForUpdates.mockClear();
+    downloading.onCheck.mockClear();
+    await expect(downloading.updater.checkNow()).resolves.toBe('update');
+    await expect(downloading.updater.checkNow()).resolves.toBe('update');
+    expect(downloading.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
+    // Reported on every call, repeats included: each one is a request to surface the notice.
+    expect(downloading.onCheck.mock.calls).toStrictEqual([['update'], ['update']]);
+
+    const ready = setup();
+    ready.updater.start();
+    ready.autoUpdater.emit('update-downloaded', {}, 'notes', '0.2.0', new Date(), 'x');
+    await expect(ready.updater.checkNow()).resolves.toBe('update');
+    expect(ready.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
+    expect(ready.onCheck.mock.calls).toStrictEqual([['update']]);
+
+    const failed = setup();
+    failed.updater.start();
+    failed.autoUpdater.emit('error', new Error(SIGNATURE_MISMATCH));
+    await expect(failed.updater.checkNow()).resolves.toBe('update');
+    expect(failed.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
+  });
+
+  it('a second request while one is in flight joins it: one check, one shared outcome', async () => {
+    const { autoUpdater, onCheck, updater } = setup();
+    updater.start();
+
+    const first = updater.checkNow();
+    const second = updater.checkNow();
+    expect(second).toBe(first);
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+    expect(onCheck.mock.calls).toStrictEqual([['checking']]);
+
+    autoUpdater.emit('update-not-available');
+    await expect(first).resolves.toBe('up-to-date');
+    expect(onCheck.mock.calls).toStrictEqual([['checking'], ['up-to-date']]);
+  });
+
+  it('joins an automatic check already in flight instead of starting another', async () => {
+    const { autoUpdater, updater } = setup();
+    updater.start();
+    vi.advanceTimersByTime(UPDATE_INITIAL_DELAY_MS);
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+
+    const result = updater.checkNow();
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+
+    autoUpdater.emit('update-not-available');
+    await expect(result).resolves.toBe('up-to-date');
+  });
+
+  it('an automatic tick while a manual check is in flight is skipped, and the schedule is unchanged', async () => {
+    const { autoUpdater, updater } = setup();
+    updater.start();
+    vi.advanceTimersByTime(UPDATE_INITIAL_DELAY_MS);
+    autoUpdater.emit('update-not-available');
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+
+    // A manual check a few seconds before the next tick, still unanswered when it lands.
+    vi.advanceTimersByTime(UPDATE_INTERVAL_MS - 5_000);
+    const result = updater.checkNow();
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(2);
+    vi.advanceTimersByTime(5_000);
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(2);
+
+    autoUpdater.emit('update-not-available');
+    await expect(result).resolves.toBe('up-to-date');
+
+    // The following tick still lands one interval after the skipped one.
+    vi.advanceTimersByTime(UPDATE_INTERVAL_MS - 1);
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(2);
+    vi.advanceTimersByTime(1);
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(3);
+  });
+
+  it('a manual check before the first automatic one leaves that first check on schedule', async () => {
+    const { autoUpdater, updater } = setup();
+    updater.start();
+    vi.advanceTimersByTime(10_000);
+
+    const result = updater.checkNow();
+    autoUpdater.emit('update-not-available');
+    await expect(result).resolves.toBe('up-to-date');
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+
+    vi.advanceTimersByTime(UPDATE_INITIAL_DELAY_MS - 10_000 - 1);
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(1);
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(2);
+    vi.advanceTimersByTime(UPDATE_INTERVAL_MS);
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(3);
+  });
+
+  it('automatic checks stay silent: their outcomes are never reported as a check', () => {
+    const { autoUpdater, onCheck, updater } = setup();
+    updater.start();
+
+    vi.advanceTimersByTime(UPDATE_INITIAL_DELAY_MS);
+    autoUpdater.emit('update-not-available');
+    vi.advanceTimersByTime(UPDATE_INTERVAL_MS);
+    autoUpdater.emit('error', new Error('net::ERR_INTERNET_DISCONNECTED'));
+    vi.advanceTimersByTime(UPDATE_INTERVAL_MS);
+    autoUpdater.emit('update-available');
+
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(3);
+    expect(onCheck).not.toHaveBeenCalled();
+  });
+
+  it('an unanswered check gives up after the timeout as error, and the next request checks afresh', async () => {
+    const { autoUpdater, onCheck, log, updater } = setup();
+    updater.start();
+
+    const result = updater.checkNow();
+    vi.advanceTimersByTime(UPDATE_CHECK_TIMEOUT_MS - 1);
+    await flush();
+    expect(onCheck.mock.calls).toStrictEqual([['checking']]);
+    vi.advanceTimersByTime(1);
+
+    await expect(result).resolves.toBe('error');
+    expect(onCheck).toHaveBeenLastCalledWith('error');
+    expect(log).toHaveBeenCalledTimes(1);
+
+    // A late answer to the abandoned check is not reported again.
+    autoUpdater.emit('update-not-available');
+    expect(onCheck).toHaveBeenCalledTimes(2);
+
+    updater.checkNow();
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(2);
+  });
+
+  it('an answer emitted synchronously by checkForUpdates still settles the check', async () => {
+    const { autoUpdater, onCheck, updater } = setup();
+    autoUpdater.checkForUpdates.mockImplementation(() => {
+      autoUpdater.emit('update-not-available');
+    });
+    updater.start();
+
+    await expect(updater.checkNow()).resolves.toBe('up-to-date');
+    expect(onCheck.mock.calls).toStrictEqual([['checking'], ['up-to-date']]);
+
+    // Nothing left armed: the timeout never fires a second report.
+    vi.advanceTimersByTime(UPDATE_CHECK_TIMEOUT_MS);
+    expect(onCheck).toHaveBeenCalledTimes(2);
+  });
+
+  it('before start() it reports error without touching autoUpdater', async () => {
+    const { autoUpdater, updater } = setup();
+    await expect(updater.checkNow()).resolves.toBe('error');
+    expect(autoUpdater.checkForUpdates).not.toHaveBeenCalled();
+  });
+});
+
 describe('registerUpdaterIpc', () => {
   // Injected `handle` (main.ts passes `ipcMain.handle.bind(ipcMain)`): records each registration
   // so a test can invoke the handler exactly as ipcMain would. No `electron` mock needed.
@@ -422,13 +660,19 @@ describe('registerUpdaterIpc', () => {
   }
 
   function fakeUpdater(state: UpdateState): Updater {
-    return { start: vi.fn(), state: vi.fn(() => state), install: vi.fn() };
+    return {
+      start: vi.fn(),
+      state: vi.fn(() => state),
+      install: vi.fn(),
+      checkNow: vi.fn(async () => 'up-to-date' as const),
+    };
   }
 
-  it('registers exactly the four update channels', () => {
+  it('registers exactly the five update channels', () => {
     const { handle, handlers } = register(null);
-    expect(handle).toHaveBeenCalledTimes(4);
+    expect(handle).toHaveBeenCalledTimes(5);
     expect([...handlers.keys()].sort()).toEqual([
+      'ntwine:checkForUpdates',
       'ntwine:getAppVersion',
       'ntwine:getUpdateState',
       'ntwine:installUpdate',
@@ -448,10 +692,32 @@ describe('registerUpdaterIpc', () => {
     expect(await invoke('ntwine:getAppVersion')).toBe('0.3.1');
   });
 
-  it('with no updater, getUpdateState is idle and installUpdate is a no-op', async () => {
+  it('with no updater, getUpdateState is idle, installUpdate is a no-op, and a check is unsupported', async () => {
     const { invoke } = register(null);
     expect(await invoke('ntwine:getUpdateState')).toEqual({ kind: 'idle' });
     await expect(Promise.resolve(invoke('ntwine:installUpdate'))).resolves.toBeUndefined();
+    expect(await invoke('ntwine:checkForUpdates')).toBe('unsupported');
+  });
+
+  it('checkForUpdates delegates to the updater and answers its outcome', async () => {
+    const updater = fakeUpdater({ kind: 'idle' });
+    const { invoke } = register(updater);
+    expect(await invoke('ntwine:checkForUpdates')).toBe('up-to-date');
+    expect(updater.checkNow).toHaveBeenCalledTimes(1);
+  });
+
+  it('checkNowOrUnsupported never checks without an updater', async () => {
+    await expect(checkNowOrUnsupported(null)).resolves.toBe('unsupported');
+    const updater = fakeUpdater({ kind: 'idle' });
+    await expect(checkNowOrUnsupported(updater)).resolves.toBe('up-to-date');
+  });
+
+  it("a fixedStateUpdater's check never touches the network: up-to-date when idle, update otherwise", async () => {
+    await expect(fixedStateUpdater({ kind: 'idle' }).checkNow()).resolves.toBe('up-to-date');
+    await expect(fixedStateUpdater({ kind: 'downloading' }).checkNow()).resolves.toBe('update');
+    await expect(
+      fixedStateUpdater({ kind: 'ready', version: '0.4.0' }).checkNow(),
+    ).resolves.toBe('update');
   });
 
   it('a fixedStateUpdater answers its pinned state, and start/install do nothing', async () => {
