@@ -3,11 +3,13 @@
 // two surfaces at the top of the window: the banner (`banner`) while it is not dismissed, and the
 // compact top-bar button (`reminder`) once it is. Two actions hang off them: restart-to-install
 // when `ready`, and open the releases page when a signature mismatch left the update `failed`.
-// Main owns every decision; this store only reflects it and remembers whether the user dismissed
-// the current notice.
+// It also carries the last manual check (`check`), which the Settings sheet shows beside the
+// version; a check that reports `update` brings a dismissed banner back. Main owns every
+// decision; this store only reflects it and remembers whether the user dismissed the current
+// notice.
 import { makeAutoObservable, runInAction } from 'mobx';
 import './configure';
-import type { NtwineApi, UpdateState } from '../../shared/ipcTypes';
+import type { NtwineApi, UpdateCheck, UpdateState } from '../../shared/ipcTypes';
 
 /** The states there is something to say about: everything but `idle`. */
 export type NoticeState = Exclude<UpdateState, { kind: 'idle' }>;
@@ -16,6 +18,11 @@ export class UpdateStore {
   state: UpdateState = { kind: 'idle' };
   dismissed = false;
   version: string | null = null;
+  /** The last manual-check report from main. */
+  check: UpdateCheck = 'none';
+  /** A `checkForUpdates()` from this window has not been answered yet. Kept apart from `check` so
+   * the button can be disabled at once without this side claiming a check main may not run. */
+  requesting = false;
 
   // Plain (not `private`) field, assigned in the constructor body — see LibraryStore.ts's `api`
   // field for why: a `makeAutoObservable` overrides-typing limitation (empirically confirmed)
@@ -40,6 +47,12 @@ export class UpdateStore {
     return this.dismissed ? noticeOf(this.state) : null;
   }
 
+  /** A manual check is under way, from this window's button or from the menu: the button is
+   * disabled until it is answered. */
+  get checking(): boolean {
+    return this.requesting || this.check === 'checking';
+  }
+
   /**
    * Subscribes to `onUpdateState` BEFORE fetching the current state, so a transition broadcast
    * while `getUpdateState` is in flight can't be lost. Latest wins: once any broadcast has landed,
@@ -56,6 +69,7 @@ export class UpdateStore {
       broadcastSeen = true;
       this.applyState(s);
     });
+    this.api.onUpdateCheck((c) => this.applyCheck(c));
     const [version, state] = await Promise.all([
       this.api.getAppVersion(),
       this.api.getUpdateState(),
@@ -81,6 +95,22 @@ export class UpdateStore {
     await this.api.installUpdate();
   }
 
+  /** The Settings button. Ignored while a check is already under way (a double click, or a menu
+   * check). Main's answer is applied when it arrives; any reports broadcast meanwhile (`checking`)
+   * arrive through `onUpdateCheck`. IPC failures reject through, like `install()`. */
+  async checkForUpdates(): Promise<void> {
+    if (this.checking) return;
+    this.requesting = true;
+    try {
+      const result = await this.api.checkForUpdates();
+      runInAction(() => this.applyCheck(result));
+    } finally {
+      runInAction(() => {
+        this.requesting = false;
+      });
+    }
+  }
+
   /** Opens the releases page (main-fixed URL); a no-op unless the update `failed`. */
   async openReleases(): Promise<void> {
     if (this.state.kind !== 'failed') return;
@@ -95,6 +125,13 @@ export class UpdateStore {
   private applyState(next: UpdateState): void {
     if (next.kind !== 'idle' && !sameState(this.state, next)) this.dismissed = false;
     this.state = next;
+  }
+
+  // `update` means the user asked and there is a notice to show, so it re-shows a dismissed banner
+  // every time, repeats included. No other report touches the banner.
+  private applyCheck(next: UpdateCheck): void {
+    this.check = next;
+    if (next === 'update') this.dismissed = false;
   }
 }
 

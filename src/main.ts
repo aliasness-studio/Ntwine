@@ -457,6 +457,7 @@ app.whenReady().then(async () => {
         }),
         onState: (s: UpdateState) => sendToWindow('ntwine:update-state', s),
         onCheck: (c: UpdateCheck) => {
+          sendToWindow('ntwine:update-check', c);
           if ((c === 'checking') !== menuChecking) {
             menuChecking = c === 'checking';
             setAppMenu();

@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { UpdateState } from '../../shared/ipcTypes';
+import type { UpdateCheck, UpdateState } from '../../shared/ipcTypes';
 import { UpdateStore } from './UpdateStore';
 
-// Full `NtwineApi`-shaped fake, same rationale as ImportStore.test.ts's — the five self-update
+// Full `NtwineApi`-shaped fake, same rationale as ImportStore.test.ts's — the seven self-update
 // methods are overridable per test (UpdateStore only ever calls these), the rest are inert
 // defaults it never touches. Kept untyped-as-`NtwineApi` so the overridden fields keep their
 // `Mock<...>` shape for direct assertions.
@@ -13,6 +13,8 @@ function makeFakeApi(
     installUpdate: () => Promise<void>;
     openReleasesPage: () => Promise<void>;
     getAppVersion: () => Promise<string>;
+    checkForUpdates: () => Promise<UpdateCheck>;
+    onUpdateCheck: (cb: (c: UpdateCheck) => void) => () => void;
   }> = {},
 ) {
   return {
@@ -50,7 +52,30 @@ function makeFakeApi(
     installUpdate: vi.fn(over.installUpdate ?? (async () => {})),
     openReleasesPage: vi.fn(over.openReleasesPage ?? (async () => {})),
     getAppVersion: vi.fn(over.getAppVersion ?? (async () => '1.2.3')),
+    checkForUpdates: vi.fn(over.checkForUpdates ?? (async (): Promise<UpdateCheck> => 'up-to-date')),
+    onUpdateCheck: vi.fn(over.onUpdateCheck ?? (() => () => {})),
   };
+}
+
+// The 'ntwine:update-check' broadcast, same shape as makeUpdateChannel below.
+function makeCheckChannel() {
+  let cb: ((c: UpdateCheck) => void) | null = null;
+  const onUpdateCheck = vi.fn((handler: (c: UpdateCheck) => void) => {
+    cb = handler;
+    return () => {};
+  });
+  const emit = (c: UpdateCheck) => cb?.(c);
+  return { onUpdateCheck, emit };
+}
+
+// A `checkForUpdates` whose answer the test releases by hand.
+function deferredCheck() {
+  let answer: (c: UpdateCheck) => void = () => {};
+  const checkForUpdates = () =>
+    new Promise<UpdateCheck>((r) => {
+      answer = r;
+    });
+  return { checkForUpdates, answer: (c: UpdateCheck) => answer(c) };
 }
 
 // A controllable 'ntwine:update-state' broadcast channel: `onUpdateState` captures whichever
@@ -292,5 +317,139 @@ describe('UpdateStore', () => {
     await expect(store.install()).rejects.toThrow('install boom');
     channel.emit(FAILED);
     await expect(store.openReleases()).rejects.toThrow('open boom');
+  });
+});
+
+describe('UpdateStore: manual check', () => {
+  it('starts with no check and nothing in flight', () => {
+    const store = new UpdateStore(makeFakeApi());
+    expect(store.check).toBe('none');
+    expect(store.checking).toBe(false);
+  });
+
+  it('checkForUpdates() asks main once and shows its answer', async () => {
+    const api = makeFakeApi({ checkForUpdates: async () => 'up-to-date' });
+    const store = new UpdateStore(api);
+    await store.init();
+
+    await store.checkForUpdates();
+
+    expect(api.checkForUpdates).toHaveBeenCalledTimes(1);
+    expect(store.check).toBe('up-to-date');
+    expect(store.checking).toBe(false);
+  });
+
+  it('a second click while the first is unanswered does nothing (double-click guard)', async () => {
+    const deferred = deferredCheck();
+    const api = makeFakeApi({ checkForUpdates: deferred.checkForUpdates });
+    const store = new UpdateStore(api);
+    await store.init();
+
+    const first = store.checkForUpdates();
+    expect(store.checking).toBe(true);
+    await store.checkForUpdates();
+    expect(api.checkForUpdates).toHaveBeenCalledTimes(1);
+
+    deferred.answer('error');
+    await first;
+    expect(store.check).toBe('error');
+    expect(store.checking).toBe(false);
+  });
+
+  it('never claims to be checking on its own: the text comes only from main', async () => {
+    const deferred = deferredCheck();
+    const store = new UpdateStore(makeFakeApi({ checkForUpdates: deferred.checkForUpdates }));
+    await store.init();
+
+    const pending = store.checkForUpdates();
+    // The button is disabled, but `check` is still main's last word: no "Checking…" for a build
+    // that answers `unsupported`.
+    expect(store.checking).toBe(true);
+    expect(store.check).toBe('none');
+
+    deferred.answer('unsupported');
+    await pending;
+    expect(store.check).toBe('unsupported');
+  });
+
+  it('a check started from the menu shows through the broadcast and blocks the button meanwhile', async () => {
+    const checks = makeCheckChannel();
+    const api = makeFakeApi({ onUpdateCheck: checks.onUpdateCheck });
+    const store = new UpdateStore(api);
+    await store.init();
+    expect(checks.onUpdateCheck).toHaveBeenCalledTimes(1);
+
+    checks.emit('checking');
+    expect(store.check).toBe('checking');
+    expect(store.checking).toBe(true);
+    await store.checkForUpdates();
+    expect(api.checkForUpdates).not.toHaveBeenCalled();
+
+    checks.emit('up-to-date');
+    expect(store.check).toBe('up-to-date');
+    expect(store.checking).toBe(false);
+  });
+
+  it('an update answer brings a dismissed banner back', async () => {
+    const store = new UpdateStore(
+      makeFakeApi({
+        getUpdateState: async () => DOWNLOADING,
+        checkForUpdates: async () => 'update',
+      }),
+    );
+    await store.init();
+    store.dismiss();
+    expect(store.banner).toBeNull();
+
+    await store.checkForUpdates();
+
+    expect(store.dismissed).toBe(false);
+    expect(store.banner).toEqual(DOWNLOADING);
+    expect(store.reminder).toBeNull();
+  });
+
+  it('an update broadcast (a menu check) brings a dismissed banner back too, even a repeat', async () => {
+    const checks = makeCheckChannel();
+    const store = new UpdateStore(
+      makeFakeApi({ getUpdateState: async () => READY_1, onUpdateCheck: checks.onUpdateCheck }),
+    );
+    await store.init();
+
+    store.dismiss();
+    checks.emit('update');
+    expect(store.banner).toEqual(READY_1);
+
+    store.dismiss();
+    checks.emit('update');
+    expect(store.banner).toEqual(READY_1);
+  });
+
+  it('other answers leave a dismissed banner dismissed', async () => {
+    const checks = makeCheckChannel();
+    const store = new UpdateStore(
+      makeFakeApi({ getUpdateState: async () => READY_1, onUpdateCheck: checks.onUpdateCheck }),
+    );
+    await store.init();
+    store.dismiss();
+
+    for (const c of ['checking', 'up-to-date', 'error', 'unsupported'] as const) {
+      checks.emit(c);
+      expect(store.dismissed).toBe(true);
+    }
+  });
+
+  it('an api error rejects through checkForUpdates() and frees the button', async () => {
+    const store = new UpdateStore(
+      makeFakeApi({
+        checkForUpdates: async () => {
+          throw new Error('check boom');
+        },
+      }),
+    );
+    await store.init();
+
+    await expect(store.checkForUpdates()).rejects.toThrow('check boom');
+    expect(store.checking).toBe(false);
+    expect(store.check).toBe('none');
   });
 });

@@ -3,14 +3,15 @@ import { expect, test } from './harness/fixtures';
 // The exact `window.ntwine` bridge surface (preload.ts's `api` object, `NtwineApi` in
 // ipcTypes.ts), sorted — a method silently added/removed/renamed shows up as an array diff rather
 // than a vague count mismatch. It includes the 11 user-layer methods, `startDrag` (an `invoke`,
-// not a `send`), the Splice-DB picker fallback `pickSpliceDb`, and the five self-update methods
-// `getAppVersion`, `getUpdateState`,
-// `installUpdate`, `onUpdateState`, `openReleasesPage` (present even though e2e never runs the
+// not a `send`), the Splice-DB picker fallback `pickSpliceDb`, and the seven self-update methods
+// `checkForUpdates`, `getAppVersion`, `getUpdateState`, `installUpdate`, `onUpdateCheck`,
+// `onUpdateState`, `openReleasesPage` (present even though e2e never runs the
 // updater — the bridge surface does not depend on shouldRunUpdater), the row-menu file actions
 // `revealSample`/`copySamplePath`, and `platform` (a plain value, not a method).
 const NTWINE_API_METHODS = [
   'addToCollection',
   'addUserTag',
+  'checkForUpdates',
   'copySamplePath',
   'coverUrl',
   'createCollection',
@@ -26,6 +27,7 @@ const NTWINE_API_METHODS = [
   'listTags',
   'listUserTags',
   'onImportProgress',
+  'onUpdateCheck',
   'onUpdateState',
   'openReleasesPage',
   'pickLibraryRoot',
@@ -43,7 +45,7 @@ const NTWINE_API_METHODS = [
   'startDrag',
 ];
 
-test('the security fences hold: window.open and top-level navigation are denied, no Node leaks into the renderer, and the bridge is exactly its 32 members', async ({
+test('the security fences hold: window.open and top-level navigation are denied, no Node leaks into the renderer, and the bridge is exactly its 34 members', async ({
   ntwine,
 }) => {
   const { app, page, seam } = ntwine;

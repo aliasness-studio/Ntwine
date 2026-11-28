@@ -2,7 +2,14 @@
 // https://www.electronjs.org/docs/latest/tutorial/process-model#preload-scripts
 
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
-import type { DragIcon, ImportProgress, NtwineApi, QueryFilters, UpdateState } from './shared/ipcTypes';
+import type {
+  DragIcon,
+  ImportProgress,
+  NtwineApi,
+  QueryFilters,
+  UpdateCheck,
+  UpdateState,
+} from './shared/ipcTypes';
 
 // THE typed IPC bridge. Every method but the exceptions below is a plain
 // `ipcMain.handle`/`ipcRenderer.invoke` round-trip on the `ntwine:<method>` channel ipc.ts (or,
@@ -12,7 +19,8 @@ import type { DragIcon, ImportProgress, NtwineApi, QueryFilters, UpdateState } f
 //    (ipc.ts's `sendProgress` -> `webContents.send`) rather than invoke/handle, since main
 //    pushes multiple events over the lifetime of one import, not a single request/response.
 //    `onUpdateState` is the same shape for the 'ntwine:update-state' broadcast (updater.ts's
-//    `onState`, once per state transition).
+//    `onState`, once per state transition), and `onUpdateCheck` for 'ntwine:update-check'
+//    (`onCheck`, each manual-check report).
 //  - `platform` is a plain value — `process.platform`, which a sandboxed preload still has.
 //  - `sampleUrl`/`coverUrl` are pure template-string helpers with no IPC round-trip at all — the
 //    renderer already knows the URL shape (`sample://s/<id>`, `cover://p/<id>`); asking main
@@ -84,7 +92,7 @@ const api: NtwineApi = {
   removeFromCollection: (collectionId: string, sampleId: number) =>
     ipcRenderer.invoke('ntwine:removeFromCollection', collectionId, sampleId),
 
-  // Self-update — 5 methods.
+  // Self-update — 7 methods.
   getUpdateState: () => ipcRenderer.invoke('ntwine:getUpdateState'),
 
   onUpdateState: (cb) => {
@@ -98,6 +106,14 @@ const api: NtwineApi = {
   openReleasesPage: () => ipcRenderer.invoke('ntwine:openReleasesPage'),
 
   getAppVersion: () => ipcRenderer.invoke('ntwine:getAppVersion'),
+
+  checkForUpdates: () => ipcRenderer.invoke('ntwine:checkForUpdates'),
+
+  onUpdateCheck: (cb) => {
+    const listener = (_event: IpcRendererEvent, c: UpdateCheck) => cb(c);
+    ipcRenderer.on('ntwine:update-check', listener);
+    return () => ipcRenderer.removeListener('ntwine:update-check', listener);
+  },
 };
 
 // E2E flag: main appends `--ntwine-e2e` to webPreferences.additionalArguments
