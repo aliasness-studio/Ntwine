@@ -51,8 +51,12 @@ describe('readE2EConfig', () => {
     // Not honoured outside E2E mode — the whole config is null, hidden included.
     expect(readE2EConfig({ NTWINE_E2E_HIDDEN: '1', NTWINE_USER_DATA: path.join(ABS, 'ud') })).toBeNull();
   });
-  it('pins the update state to "downloading" or "ready:<release name>", and refuses any other supplied value', () => {
+  it('pins the update state to "idle", "downloading" or "ready:<release name>", and refuses any other supplied value', () => {
     const base = { NTWINE_E2E: '1', NTWINE_USER_DATA: path.join(ABS, 'ud') };
+    // "idle" pins an updater that is present (unlike no pin at all) but has nothing newer.
+    expect(readE2EConfig({ ...base, NTWINE_E2E_UPDATE_STATE: 'idle' })?.updateState).toStrictEqual({
+      kind: 'idle',
+    });
     expect(readE2EConfig({ ...base, NTWINE_E2E_UPDATE_STATE: 'downloading' })?.updateState).toStrictEqual({
       kind: 'downloading',
     });
@@ -66,7 +70,8 @@ describe('readE2EConfig', () => {
     });
     expect(readE2EConfig({ ...base, NTWINE_E2E_UPDATE_STATE: '' })?.updateState).toBeNull();
     for (const value of [
-      'idle',
+      'Idle',
+      ' idle',
       'ready',
       'ready:',
       'ready:  ',
